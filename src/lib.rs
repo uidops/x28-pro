@@ -108,6 +108,8 @@ const CMD_BAND_LOCK: u32 = 161;
 // Cell lock fields as used by github.com/mattDev0/airtel-5g-monitor (ZLT):
 // subcmd 0 writes the LTE lock, subcmd 1 the NR lock.
 const CMD_CELL_LOCK: u32 = 160;
+/// APN settings page; subcmd 3 is the main (selected) APN.
+const CMD_APN_CONFIG: u32 = 213;
 const CMD_OPERATOR_SELECT: u32 = 228;
 const CMD_WRITE_TOKEN: u32 = 233;
 const CMD_NETWORK_MODE: u32 = 256;
@@ -574,6 +576,42 @@ impl WanInfo {
     }
 }
 
+/// The APN page's settings for the selected profile (cmd 213, subcmd 3):
+/// IP stack (`IPV4V6`), MTU and NAT. Re-saving them makes the modem dial again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ApnConfig {
+    pub select_type: Option<String>,
+    pub mtu: Option<String>,
+    /// `1` = NAT on, `0` = off.
+    pub nat: Option<String>,
+}
+
+impl ApnConfig {
+    fn from_reply(reply: &Value) -> Self {
+        Self {
+            select_type: text(reply, "selectType"),
+            mtu: text(reply, "apnMTU"),
+            nat: text(reply, "apnNatName"),
+        }
+    }
+
+    /// `IPV4V6 · MTU 1500`
+    pub fn label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(t) = self.select_type.as_deref() {
+            parts.push(t.to_string());
+        }
+        if let Some(mtu) = self.mtu.as_deref() {
+            parts.push(format!("MTU {mtu}"));
+        }
+        if parts.is_empty() {
+            "APN settings".to_string()
+        } else {
+            parts.join(" · ")
+        }
+    }
+}
+
 /// Pick the connection details out of a cmd 0 reply by field name, since
 /// firmware builds name them differently (`wanIP`, `wan_ipv6`, `dns1`,
 /// `primary_dns`, `apn`, ...). Unset values (`0.0.0.0`, `::`) are skipped.
@@ -777,12 +815,21 @@ impl Client {
 
     /// Read a settings command. Replies carry no `success` flag, only data.
     fn get(&self, cmd: u32) -> Result<Value, String> {
-        let reply = self.rpc(&json!({
+        self.get_with(cmd, json!({}))
+    }
+
+    /// Read a settings command with extra request fields (`subcmd`, ...).
+    fn get_with(&self, cmd: u32, extra: Value) -> Result<Value, String> {
+        let mut payload = json!({
             "cmd": cmd,
             "method": "GET",
             "sessionId": self.session.clone().unwrap_or_default(),
             "language": "CN",
-        }))?;
+        });
+        if let (Some(dst), Value::Object(src)) = (payload.as_object_mut(), extra) {
+            dst.extend(src);
+        }
+        let reply = self.rpc(&payload)?;
         match reply.get("message").and_then(Value::as_str) {
             Some(m) if is_auth_error(m) => Err(m.to_string()),
             _ => Ok(reply),
@@ -917,6 +964,30 @@ impl Client {
             "nr_lock_cell_band": join(|c| &c.band),
         });
         self.authed(|c| c.post(CMD_CELL_LOCK, fields.clone()).map(drop))
+    }
+
+    /// Re-save the APN the router is using, unchanged.
+    ///
+    /// The web UI's APN page saves cmd 213 subcmd 3 (IP stack, MTU, NAT) for
+    /// the selected profile; the firmware re-applies it and the modem dials
+    /// again, which is how a new address is requested from the operator.
+    pub fn resave_apn(&mut self) -> Result<ApnConfig, String> {
+        self.authed(|c| {
+            let apn = ApnConfig::from_reply(&c.get_with(CMD_APN_CONFIG, json!({ "subcmd": 3 }))?);
+            let Some(select_type) = apn.select_type.clone() else {
+                return Err("the router didn't report its APN settings".to_string());
+            };
+            c.post(
+                CMD_APN_CONFIG,
+                json!({
+                    "subcmd": 3,
+                    "selectType": select_type,
+                    "apnMTU": apn.mtu.clone().unwrap_or_else(|| "1500".to_string()),
+                    "apnNatName": apn.nat.clone().unwrap_or_else(|| "0".to_string()),
+                }),
+            )?;
+            Ok(apn)
+        })
     }
 
     pub fn reboot(&mut self) -> Result<(), String> {
@@ -1394,6 +1465,10 @@ fn check_ok(value: &Value, what: &str) -> Result<(), String> {
     if value.get("success").and_then(Value::as_bool) == Some(true) {
         return Ok(());
     }
+    // The APN page reports success as `message: "0"` with no `success` flag.
+    if value.get("message").and_then(Value::as_str) == Some("0") {
+        return Ok(());
+    }
     let msg = value
         .get("message")
         .map(|m| m.to_string())
@@ -1669,6 +1744,36 @@ mod tests {
 
         let unset = json!({ "wanIP": "0.0.0.0", "dns1": "0.0.0.0" });
         assert!(wan_info(&unset).is_empty());
+    }
+
+    #[test]
+    fn apn_config_reads_the_selected_profile() {
+        // As read from the user's X28 (cmd 213, subcmd 3).
+        let reply = json!({
+            "success": true,
+            "cmd": 213,
+            "apnNatName": "1",
+            "apnMTU": "1500",
+            "selectType": "IPV4V6",
+            "clatMode": "0",
+        });
+        let apn = ApnConfig::from_reply(&reply);
+        assert_eq!(apn.select_type.as_deref(), Some("IPV4V6"));
+        assert_eq!(apn.mtu.as_deref(), Some("1500"));
+        assert_eq!(apn.nat.as_deref(), Some("1"));
+        assert_eq!(apn.label(), "IPV4V6 · MTU 1500");
+
+        assert_eq!(ApnConfig::default().label(), "APN settings");
+        assert!(ApnConfig::from_reply(&json!({ "success": true })).select_type.is_none());
+    }
+
+    #[test]
+    fn firmware_message_zero_counts_as_success() {
+        // The APN page answers `{"message":"0"}` instead of `success: true`.
+        assert!(check_ok(&json!({ "message": "0" }), "apn").is_ok());
+        assert!(check_ok(&json!({ "success": true }), "apn").is_ok());
+        assert!(check_ok(&json!({ "message": "NO_AUTH" }), "apn").is_err());
+        assert!(check_ok(&json!({ "message": "1" }), "apn").is_err());
     }
 
     #[test]

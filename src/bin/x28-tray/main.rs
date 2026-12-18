@@ -20,6 +20,7 @@
 
 mod appkit;
 mod assets;
+mod field;
 mod icon;
 mod panel;
 mod popover;
@@ -307,36 +308,54 @@ fn apply_network_mode(mode: NetworkMode, cx: &mut App) {
     });
 }
 
-/// Lock LTE to one cell, or unlock (`None`).
-fn apply_lte_cell_lock(cell: Option<LteCell>, cx: &mut App) {
-    let busy = match &cell {
-        Some(c) => format!("Locking 4G to EARFCN {}", c.earfcn),
+/// Re-save the selected APN unchanged so the modem re-dials and asks the
+/// operator for a new address.
+fn apply_apn_resave(cx: &mut App) {
+    router_task(cx, "Re-saving the APN", true, |c| {
+        let apn = c.resave_apn()?;
+        Ok(format!(
+            "APN re-saved ({}). The modem should re-dial for a new IP. {REATTACH_NOTE}",
+            apn.label()
+        ))
+    });
+}
+
+/// Lock LTE to a list of cells, or unlock (`None`).
+fn apply_lte_cell_lock(cells: Option<Vec<LteCell>>, cx: &mut App) {
+    let busy = match &cells {
+        Some(c) if c.len() == 1 => format!("Locking 4G to EARFCN {}", c[0].earfcn),
+        Some(c) => format!("Locking 4G to {} cells", c.len()),
         None => "Unlocking the 4G cell".to_string(),
     };
     router_task(cx, busy, true, move |c| {
-        c.set_lte_cell_lock(cell.as_ref().map(std::slice::from_ref))?;
-        Ok(match &cell {
-            Some(cell) => format!("4G locked to EARFCN {} PCI {}. {REATTACH_NOTE}", cell.earfcn, or_any(&cell.pci)),
+        c.set_lte_cell_lock(cells.as_deref())?;
+        Ok(match &cells {
+            Some(cells) if cells.len() == 1 => {
+                format!("4G locked to EARFCN {} PCI {}. {REATTACH_NOTE}", cells[0].earfcn, or_any(&cells[0].pci))
+            }
+            Some(cells) => format!("4G locked to {} cells. {REATTACH_NOTE}", cells.len()),
             None => format!("4G cell unlocked. {REATTACH_NOTE}"),
         })
     });
 }
 
-/// Lock NR to one cell, or unlock (`None`).
-fn apply_nr_cell_lock(cell: Option<NrCell>, cx: &mut App) {
-    let busy = match &cell {
-        Some(c) => format!("Locking 5G to n{} ARFCN {}", c.band, c.arfcn),
+/// Lock NR to a list of cells, or unlock (`None`).
+fn apply_nr_cell_lock(cells: Option<Vec<NrCell>>, cx: &mut App) {
+    let busy = match &cells {
+        Some(c) if c.len() == 1 => format!("Locking 5G to n{} ARFCN {}", c[0].band, c[0].arfcn),
+        Some(c) => format!("Locking 5G to {} cells", c.len()),
         None => "Unlocking the 5G cell".to_string(),
     };
     router_task(cx, busy, true, move |c| {
-        c.set_nr_cell_lock(cell.as_ref().map(std::slice::from_ref))?;
-        Ok(match &cell {
-            Some(cell) => format!(
+        c.set_nr_cell_lock(cells.as_deref())?;
+        Ok(match &cells {
+            Some(cells) if cells.len() == 1 => format!(
                 "5G locked to n{} ARFCN {} PCI {}. {REATTACH_NOTE}",
-                cell.band,
-                cell.arfcn,
-                or_any(&cell.pci)
+                cells[0].band,
+                cells[0].arfcn,
+                or_any(&cells[0].pci)
             ),
+            Some(cells) => format!("5G locked to {} cells. {REATTACH_NOTE}", cells.len()),
             None => format!("5G cell unlocked. {REATTACH_NOTE}"),
         })
     });

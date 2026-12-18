@@ -8,8 +8,7 @@ use std::collections::BTreeSet;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, App, Context, Div, FocusHandle, FontWeight, Hsla, KeyDownEvent, MouseButton, Render,
-    Subscription, Window,
+    div, px, App, Context, Div, FontWeight, Hsla, KeyDownEvent, Render, Subscription, Window,
 };
 use x28_pro::{
     operator_name, validate_lte_cells, validate_nr_cells, BandLock, CellLock, Client, Config, Heat,
@@ -17,6 +16,7 @@ use x28_pro::{
     mode_allows_nr, signal_label, OPERATORS,
 };
 
+use crate::field::{field_cell, Field};
 use crate::theme::Theme;
 use crate::{apply_lte_cell_lock, apply_nr_cell_lock, read_router_settings, router_task, AppState, REATTACH_NOTE};
 
@@ -118,103 +118,6 @@ impl NetworkDraft {
     }
 }
 
-/// One editable settings row: a label, a buffer with a cursor, and the focus
-/// handle that routes keystrokes to it.
-struct Field {
-    label: &'static str,
-    chars: Vec<char>,
-    cursor: usize,
-    focus: FocusHandle,
-    masked: bool,
-    /// Accepts digits only.
-    numeric: bool,
-}
-
-impl Field {
-    fn new(label: &'static str, value: &str, masked: bool, cx: &mut App) -> Self {
-        let chars: Vec<char> = value.chars().collect();
-        Self {
-            label,
-            cursor: chars.len(),
-            chars,
-            focus: cx.focus_handle(),
-            masked,
-            numeric: false,
-        }
-    }
-
-    fn numeric(mut self) -> Self {
-        self.numeric = true;
-        self
-    }
-
-    fn set(&mut self, value: &str) {
-        self.chars = value.chars().collect();
-        self.cursor = self.chars.len();
-    }
-
-    fn value(&self) -> String {
-        self.chars.iter().collect()
-    }
-
-    fn display(&self) -> String {
-        if self.masked && !self.chars.is_empty() {
-            "•".repeat(self.chars.len())
-        } else {
-            self.value()
-        }
-    }
-
-    fn handle_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Panel>,
-    ) {
-        let stroke = &event.keystroke;
-        let command = stroke.modifiers.platform || stroke.modifiers.control;
-
-        match stroke.key.as_str() {
-            "backspace" => {
-                if command {
-                    // cmd-backspace clears the field
-                    self.chars.clear();
-                    self.cursor = 0;
-                } else if self.cursor > 0 {
-                    self.cursor -= 1;
-                    self.chars.remove(self.cursor);
-                }
-            }
-            "delete" => {
-                if self.cursor < self.chars.len() {
-                    self.chars.remove(self.cursor);
-                }
-            }
-            "left" => self.cursor = self.cursor.saturating_sub(1),
-            "right" => self.cursor = (self.cursor + 1).min(self.chars.len()),
-            "home" | "up" => self.cursor = 0,
-            "end" | "down" => self.cursor = self.chars.len(),
-            "escape" => window.blur(),
-            "tab" | "enter" => {} // handled by the caller
-            _ => {
-                if !command {
-                    if let Some(ch) = stroke.key_char.as_deref() {
-                        let allowed = |c: char| !c.is_control() && (!self.numeric || c.is_ascii_digit());
-                        if ch.chars().all(allowed) {
-                            let insertion: Vec<char> = ch.chars().collect();
-                            let added = insertion.len();
-                            let at = self.cursor;
-                            self.chars.splice(at..at, insertion);
-                            self.cursor = at + added;
-                        }
-                    }
-                }
-            }
-        }
-        cx.notify();
-    }
-}
-
 pub(crate) struct Panel {
     tab: Tab,
     fields: Vec<Field>,
@@ -230,8 +133,11 @@ pub(crate) struct Panel {
     /// Cell lock radio choice per radio; `None` = what the router has.
     lte_cell_lock: Option<bool>,
     nr_cell_lock: Option<bool>,
-    /// The cell lock fields were filled from the router's lock once.
-    cell_fields_loaded: bool,
+    /// Unapplied cell lists per radio; `None` = what the router has locked.
+    lte_cells: Option<Vec<LteCell>>,
+    nr_cells: Option<Vec<NrCell>>,
+    /// Why the last Add/Apply of a cell was refused.
+    cell_error: Option<String>,
     /// Re-renders with the matching scheme when the system goes light/dark.
     _appearance: Subscription,
 }
@@ -260,7 +166,9 @@ impl Panel {
             capture_note: None,
             lte_cell_lock: None,
             nr_cell_lock: None,
-            cell_fields_loaded: false,
+            lte_cells: None,
+            nr_cells: None,
+            cell_error: None,
             _appearance: cx.observe_window_appearance(window, |_, _, cx| cx.notify()),
         }
     }
@@ -273,68 +181,6 @@ impl Panel {
             read_router_settings(cx);
         }
         cx.notify();
-    }
-
-    fn focus_field(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let handle = self.fields[index].focus.clone();
-        window.focus(&handle);
-        cx.notify();
-    }
-
-    /// One Material outlined text field: overline label above the input box,
-    /// with a caret at the cursor while focused.
-    fn field_cell(&self, t: &Theme, index: usize, window: &Window, cx: &mut Context<Self>) -> Div {
-        let field = &self.fields[index];
-        let shown: Vec<char> = field.display().chars().collect();
-        let focused = field.focus.is_focused(window);
-        let focus_handle = field.focus.clone();
-
-        let content = if shown.is_empty() && !focused {
-            div()
-                .text_sm()
-                .text_color(t.outline)
-                .child(if field.masked { "••••••" } else { "—" })
-        } else if focused {
-            // Masked text has one bullet per char, so the cursor index holds.
-            let cursor = field.cursor.min(shown.len());
-            let before: String = shown[..cursor].iter().collect();
-            let after: String = shown[cursor..].iter().collect();
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .text_sm()
-                .text_color(t.on_surface)
-                .child(before)
-                .child(div().w(px(2.)).h(px(16.)).rounded_full().bg(t.primary))
-                .child(after)
-        } else {
-            div()
-                .text_sm()
-                .text_color(t.on_surface)
-                .truncate()
-                .child(shown.into_iter().collect::<String>())
-        };
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                t.overline(&field.label.to_uppercase())
-                    .text_color(if focused { t.primary } else { t.on_surface_variant }),
-            )
-            .child(
-                t.field_box(focused)
-                    .id(FIELD_IDS[index])
-                    .track_focus(&focus_handle)
-                    .cursor_text()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| this.focus_field(index, window, cx)),
-                    )
-                    .child(content),
-            )
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -366,27 +212,6 @@ impl Panel {
         }
     }
 
-    /// Fill the cell lock fields from the router's lock the first time it is
-    /// known, so a locked cell shows its values.
-    fn sync_cell_fields(&mut self, cx: &mut Context<Self>) {
-        if self.cell_fields_loaded {
-            return;
-        }
-        let Some(lock) = cx.global::<AppState>().router.as_ref().and_then(|r| r.cell_lock.clone()) else {
-            return;
-        };
-        if let Some(c) = lock.lte.as_ref().and_then(|c| c.first()) {
-            self.fields[LTE_EARFCN].set(&c.earfcn);
-            self.fields[LTE_PCI].set(&c.pci);
-        }
-        if let Some(c) = lock.nr.as_ref().and_then(|c| c.first()) {
-            self.fields[NR_BAND].set(&c.band);
-            self.fields[NR_ARFCN].set(&c.arfcn);
-            self.fields[NR_PCI].set(&c.pci);
-        }
-        self.cell_fields_loaded = true;
-    }
-
     fn lte_cell(&self) -> LteCell {
         LteCell { earfcn: self.fields[LTE_EARFCN].value(), pci: self.fields[LTE_PCI].value() }
     }
@@ -399,20 +224,104 @@ impl Panel {
         }
     }
 
-    /// Copy the serving cell into the fields.
+    /// The 4G cells to show: the unapplied list, or what the router has.
+    fn lte_cells(&self, lock: &CellLock) -> Vec<LteCell> {
+        self.lte_cells.clone().or_else(|| lock.lte.clone()).unwrap_or_default()
+    }
+
+    fn nr_cells(&self, lock: &CellLock) -> Vec<NrCell> {
+        self.nr_cells.clone().or_else(|| lock.nr.clone()).unwrap_or_default()
+    }
+
+    /// Change the 4G cell list, starting from the router's lock.
+    fn edit_lte_cells(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Vec<LteCell>)) {
+        let lock = cx.global::<AppState>().router.as_ref().and_then(|r| r.cell_lock.clone());
+        let mut cells = self.lte_cells.clone().or_else(|| lock.and_then(|l| l.lte)).unwrap_or_default();
+        change(&mut cells);
+        self.lte_cells = Some(cells);
+        self.cell_error = None;
+        cx.notify();
+    }
+
+    fn edit_nr_cells(&mut self, cx: &mut Context<Self>, change: impl FnOnce(&mut Vec<NrCell>)) {
+        let lock = cx.global::<AppState>().router.as_ref().and_then(|r| r.cell_lock.clone());
+        let mut cells = self.nr_cells.clone().or_else(|| lock.and_then(|l| l.nr)).unwrap_or_default();
+        change(&mut cells);
+        self.nr_cells = Some(cells);
+        self.cell_error = None;
+        cx.notify();
+    }
+
+    /// Append the values typed into the fields to the list.
+    fn add_cell(&mut self, nr: bool, cx: &mut Context<Self>) {
+        if nr {
+            let cell = self.nr_cell();
+            if let Err(e) = validate_nr_cells(std::slice::from_ref(&cell)) {
+                self.cell_error = Some(e);
+                cx.notify();
+                return;
+            }
+            self.edit_nr_cells(cx, |cells| {
+                if !cells.contains(&cell) {
+                    cells.push(cell);
+                }
+            });
+            self.fields[NR_BAND].set("");
+            self.fields[NR_ARFCN].set("");
+            self.fields[NR_PCI].set("");
+        } else {
+            let cell = self.lte_cell();
+            if let Err(e) = validate_lte_cells(std::slice::from_ref(&cell)) {
+                self.cell_error = Some(e);
+                cx.notify();
+                return;
+            }
+            self.edit_lte_cells(cx, |cells| {
+                if !cells.contains(&cell) {
+                    cells.push(cell);
+                }
+            });
+            self.fields[LTE_EARFCN].set("");
+            self.fields[LTE_PCI].set("");
+        }
+        cx.notify();
+    }
+
+    fn remove_cell(&mut self, nr: bool, index: usize, cx: &mut Context<Self>) {
+        if nr {
+            self.edit_nr_cells(cx, |cells| {
+                if index < cells.len() {
+                    cells.remove(index);
+                }
+            });
+        } else {
+            self.edit_lte_cells(cx, |cells| {
+                if index < cells.len() {
+                    cells.remove(index);
+                }
+            });
+        }
+    }
+
+    /// Add the serving cell to the list (and switch to "lock specific cells").
     fn use_current_cell(&mut self, nr: bool, cx: &mut Context<Self>) {
         let status = cx.global::<AppState>().status.clone();
         if nr {
             if let Some(c) = status.and_then(|s| s.current_nr_cell()) {
-                self.fields[NR_BAND].set(&c.band);
-                self.fields[NR_ARFCN].set(&c.arfcn);
-                self.fields[NR_PCI].set(&c.pci);
                 self.nr_cell_lock = Some(true);
+                self.edit_nr_cells(cx, |cells| {
+                    if !cells.contains(&c) {
+                        cells.push(c);
+                    }
+                });
             }
         } else if let Some(c) = status.and_then(|s| s.current_lte_cell()) {
-            self.fields[LTE_EARFCN].set(&c.earfcn);
-            self.fields[LTE_PCI].set(&c.pci);
             self.lte_cell_lock = Some(true);
+            self.edit_lte_cells(cx, |cells| {
+                if !cells.contains(&c) {
+                    cells.push(c);
+                }
+            });
         }
         cx.notify();
     }
@@ -421,15 +330,42 @@ impl Panel {
         let lock = cx.global::<AppState>().router.as_ref().and_then(|r| r.cell_lock.clone()).unwrap_or_default();
         if nr {
             let on = self.nr_cell_lock.unwrap_or(lock.nr.is_some());
-            apply_nr_cell_lock(on.then(|| self.nr_cell()), cx);
+            let cells = on.then(|| self.nr_cells(&lock));
+            if let Some(cells) = &cells {
+                if cells.is_empty() {
+                    self.cell_error = Some("Add at least one 5G cell, or choose Unlock.".to_string());
+                    cx.notify();
+                    return;
+                }
+                if let Err(e) = validate_nr_cells(cells) {
+                    self.cell_error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+            apply_nr_cell_lock(cells, cx);
+            self.nr_cells = None;
             self.nr_cell_lock = None;
         } else {
             let on = self.lte_cell_lock.unwrap_or(lock.lte.is_some());
-            apply_lte_cell_lock(on.then(|| self.lte_cell()), cx);
+            let cells = on.then(|| self.lte_cells(&lock));
+            if let Some(cells) = &cells {
+                if cells.is_empty() {
+                    self.cell_error = Some("Add at least one 4G cell, or choose Unlock.".to_string());
+                    cx.notify();
+                    return;
+                }
+                if let Err(e) = validate_lte_cells(cells) {
+                    self.cell_error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            }
+            apply_lte_cell_lock(cells, cx);
+            self.lte_cells = None;
             self.lte_cell_lock = None;
         }
-        // Show the router's lock values once it has been re-read.
-        self.cell_fields_loaded = false;
+        self.cell_error = None;
         cx.notify();
     }
 
@@ -997,8 +933,9 @@ impl Panel {
         }
     }
 
-    /// One radio's physical cell lock: status, unlock / lock choice, the cell
-    /// values (with "Use current cell") and its own Apply.
+    /// One radio's physical cell lock: status, unlock / lock choice, the list
+    /// of cells to lock to (typed in or taken from the serving cell) and its
+    /// own Apply.
     fn cell_card(&self, t: &Theme, window: &Window, cx: &mut Context<Self>, nr: bool, lock: &CellLock, busy: bool) -> Div {
         let (state, router_on, choice) = if nr {
             (lock.nr_state, lock.nr.is_some(), self.nr_cell_lock)
@@ -1007,6 +944,7 @@ impl Panel {
         };
         let on = choice.unwrap_or(router_on);
         let key = if nr { "nr" } else { "lte" };
+        let pci_label = |pci: &str| if pci.is_empty() { "any".to_string() } else { pci.to_string() };
 
         let state_color = match state {
             LockState::Locked => t.good,
@@ -1043,32 +981,100 @@ impl Panel {
                     .flex()
                     .flex_col()
                     .child(radio(unlock_id, !on, "Unlock", false))
-                    .child(radio(lock_id, on, "Lock specific physical cell", true)),
+                    .child(radio(lock_id, on, "Lock specific physical cells", true)),
             );
 
-        let problem = if on {
+        let cells: Vec<String> = if nr {
+            self.nr_cells(lock)
+                .iter()
+                .map(|c| format!("n{} · ARFCN {} · PCI {}", c.band, c.arfcn, pci_label(&c.pci)))
+                .collect()
+        } else {
+            self.lte_cells(lock)
+                .iter()
+                .map(|c| format!("EARFCN {} · PCI {}", c.earfcn, pci_label(&c.pci)))
+                .collect()
+        };
+
+        if on {
             let fields: Vec<usize> = if nr { vec![NR_BAND, NR_ARFCN, NR_PCI] } else { vec![LTE_EARFCN, LTE_PCI] };
             let mut row = div().flex().flex_row().gap(px(8.));
             for i in fields {
-                row = row.child(self.field_cell(t, i, window, cx).flex_1());
+                row = row.child(field_cell(&self.fields[i], t, FIELD_IDS[i], window, cx).flex_1());
             }
+            card = card.child(row);
+
+            let add = t
+                .tonal()
+                .id((key, 3usize))
+                .h(px(32.))
+                .px(px(14.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child("Add cell");
+            let add = if busy {
+                t.disabled(add)
+            } else {
+                add.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.add_cell(nr, cx)))
+            };
             let current = cx.global::<AppState>().status.as_ref().is_some_and(|s| {
                 if nr { s.current_nr_cell().is_some() } else { s.current_lte_cell().is_some() }
             });
             let use_current = t
                 .text_button()
                 .id((key, 1usize))
-                .child(if nr { "Use current 5G cell" } else { "Use current 4G cell" });
-            let use_current = if current {
+                .child(if nr { "Add current 5G cell" } else { "Add current 4G cell" });
+            let use_current = if current && !busy {
                 use_current.on_click(cx.listener(move |this, _, _, cx| this.use_current_cell(nr, cx)))
             } else {
                 t.disabled(use_current)
             };
-            card = card.child(row).child(div().flex().flex_row().child(use_current));
-            if nr { validate_nr_cells(&[self.nr_cell()]).err() } else { validate_lte_cells(&[self.lte_cell()]).err() }
-        } else {
-            None
-        };
+            card = card.child(div().flex().flex_row().items_center().gap(px(8.)).child(add).child(use_current));
+
+            if cells.is_empty() {
+                card = card.child(div().text_xs().text_color(t.on_surface_variant).child(
+                    "No cells yet: type an EARFCN and PCI (or band, ARFCN and PCI) and press Add cell.",
+                ));
+            } else {
+                let mut list = div()
+                    .rounded_xl()
+                    .border_1()
+                    .border_color(t.hairline)
+                    .bg(t.surface_container_high)
+                    .flex()
+                    .flex_col();
+                for (i, label) in cells.iter().enumerate() {
+                    let remove = t
+                        .text_button()
+                        .id((key, 10 + i))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .text_xs()
+                        .child("Remove");
+                    let remove = if busy {
+                        t.disabled(remove)
+                    } else {
+                        remove.on_click(cx.listener(move |this, _, _, cx| this.remove_cell(nr, i, cx)))
+                    };
+                    list = list.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(10.))
+                            .py(px(8.))
+                            .when(i > 0, |d| d.border_t_1().border_color(t.hairline))
+                            .child(div().flex_1().min_w(px(0.)).text_xs().child(label.clone()))
+                            .child(remove),
+                    );
+                }
+                card = card.child(list);
+            }
+        }
 
         let apply = t
             .filled()
@@ -1080,13 +1086,13 @@ impl Panel {
             .justify_center()
             .text_sm()
             .child("Apply");
-        let apply = if !busy && problem.is_none() {
+        let apply = if !busy {
             apply.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.apply_cell_lock(nr, cx)))
         } else {
             t.disabled(apply)
         };
         let mut footer = div().flex().flex_row().items_center().gap(px(12.)).child(apply);
-        if let Some(p) = problem {
+        if let Some(p) = self.cell_error.clone() {
             footer = footer.child(div().flex_1().text_xs().text_color(t.bad).child(p));
         }
         card.child(footer)
@@ -1267,14 +1273,14 @@ impl Panel {
 
     fn app_tab(&self, t: &Theme, window: &Window, cx: &mut Context<Self>) -> Div {
         let mut settings = t.card().id("settings").flex().flex_col().gap(px(14.)).py(px(14.));
-        settings = settings.child(self.field_cell(t, 0, window, cx));
+        settings = settings.child(field_cell(&self.fields[0], t, FIELD_IDS[0], window, cx));
         settings = settings.child(
             div()
                 .flex()
                 .flex_row()
                 .gap(px(10.))
-                .child(self.field_cell(t, 1, window, cx).flex_1())
-                .child(self.field_cell(t, 2, window, cx).flex_1()),
+                .child(field_cell(&self.fields[1], t, FIELD_IDS[1], window, cx).flex_1())
+                .child(field_cell(&self.fields[2], t, FIELD_IDS[2], window, cx).flex_1()),
         );
 
         // poll interval stepper
@@ -1450,10 +1456,7 @@ impl Render for Panel {
 
         let body = match self.tab {
             Tab::Status => self.status_tab(&t, cx),
-            Tab::Network => {
-                self.sync_cell_fields(cx);
-                self.network_tab(&t, window, cx)
-            }
+            Tab::Network => self.network_tab(&t, window, cx),
             Tab::Device => self.device_tab(&t, cx),
             Tab::App => self.app_tab(&t, window, cx),
         };

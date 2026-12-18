@@ -12,11 +12,14 @@ opening the router's web page.
   - operator, band chips and a per-carrier table for carrier aggregation
   - RSRP / RSRQ / SINR meters, plus 5G readings when attached to a 5G cell
   - temperature, CPU and uptime
-  - data connection: APN, IPv4, IPv6 and DNS
+  - data connection: APN, IPv4, IPv6 and DNS, with a button to re-save the
+    selected APN so the modem re-dials for a new IP
   - a pause button that stops background polling
 - **Quick settings** from the popover or the app window:
   - network mode
   - 4G and 5G band lock (only the bands the router reports as supported)
+  - cell lock: lock 4G (EARFCN + PCI) or 5G (band + ARFCN + PCI) to one or
+    several physical cells, or unlock
   - operator: automatic or a fixed network
   - router restart
 - **App window**: Status, Network, Device and App tabs; follows the system

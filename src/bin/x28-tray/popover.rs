@@ -10,13 +10,17 @@ use std::time::Instant;
 
 use gpui::prelude::*;
 use gpui::{div, px, svg, Context, Div, FocusHandle, FontWeight, Hsla, Render, Subscription, Window};
-use x28_pro::{operator_name, signal_label, Heat, LockState, NetworkMode, OperatorSelection, Quality, OPERATORS};
+use x28_pro::{
+    operator_name, signal_label, validate_lte_cells, validate_nr_cells, CellLock, Heat, LockState,
+    LteCell, NetworkMode, NrCell, OperatorSelection, Quality, OPERATORS,
+};
 
 use crate::assets::icon;
+use crate::field::{field_cell, Field};
 use crate::theme::Theme;
 use crate::{
-    apply_lte_cell_lock, apply_network_mode, apply_nr_cell_lock, apply_operator, open_panel_at,
-    router_task, AppState, PopoverRef, Quit, TogglePause, REATTACH_NOTE,
+    apply_apn_resave, apply_lte_cell_lock, apply_network_mode, apply_nr_cell_lock, apply_operator,
+    open_panel_at, router_task, AppState, PopoverRef, Quit, TogglePause, REATTACH_NOTE,
 };
 use crate::panel::Tab;
 
@@ -34,10 +38,31 @@ enum Section {
     Operator,
 }
 
+/// Field indexes in `Popover::fields`.
+const LTE_EARFCN: usize = 0;
+const LTE_PCI: usize = 1;
+const NR_BAND: usize = 2;
+const NR_ARFCN: usize = 3;
+const NR_PCI: usize = 4;
+
+/// Element ids for those fields (ElementId needs static strs).
+const CELL_FIELD_IDS: [&str; 5] = [
+    "pop-lte-earfcn",
+    "pop-lte-pci",
+    "pop-nr-band",
+    "pop-nr-arfcn",
+    "pop-nr-pci",
+];
+
 pub(crate) struct Popover {
     expanded: Option<Section>,
     /// Picked bands while a band section is open (empty = all bands).
     bands: Option<BTreeSet<u32>>,
+    /// Cell lock inputs, edited drafts and the last add/apply error.
+    fields: Vec<Field>,
+    lte_cells: Option<Vec<LteCell>>,
+    nr_cells: Option<Vec<NrCell>>,
+    cell_error: Option<String>,
     confirm_reboot: bool,
     /// Close on focus loss only after the panel has had focus once.
     was_active: bool,
@@ -55,6 +80,16 @@ impl Popover {
             focus,
             expanded: None,
             bands: None,
+            fields: vec![
+                Field::new("EARFCN", "", false, cx).numeric(),
+                Field::new("PCI", "", false, cx).numeric(),
+                Field::new("Band", "", false, cx).numeric(),
+                Field::new("ARFCN", "", false, cx).numeric(),
+                Field::new("PCI", "", false, cx).numeric(),
+            ],
+            lte_cells: None,
+            nr_cells: None,
+            cell_error: None,
             confirm_reboot: false,
             was_active: false,
             _activation: cx.observe_window_activation(window, |this, window, cx| {
@@ -72,6 +107,184 @@ impl Popover {
     fn toggle(&mut self, section: Section, cx: &mut Context<Self>) {
         self.expanded = (self.expanded != Some(section)).then_some(section);
         self.bands = None;
+        cx.notify();
+    }
+
+    /// Route keystrokes: Escape closes; Tab and typing go to the cell fields
+    /// while one of them has focus.
+    fn on_key(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            window.remove_window();
+            return;
+        }
+        let Some(i) = self.fields.iter().position(|f| f.is_focused(window)) else {
+            return;
+        };
+        if key == "tab" {
+            let len = self.fields.len();
+            let next = if event.keystroke.modifiers.shift {
+                i.checked_sub(1).unwrap_or(len - 1)
+            } else {
+                (i + 1) % len
+            };
+            let handle = self.fields[next].focus.clone();
+            window.focus(&handle);
+            cx.notify();
+            return;
+        }
+        self.fields[i].handle_key(event, window, cx);
+    }
+
+    fn router_lock(&self, cx: &Context<Self>) -> CellLock {
+        cx.global::<AppState>().router.as_ref().and_then(|r| r.cell_lock.clone()).unwrap_or_default()
+    }
+
+    /// The 4G cells to show: the unapplied list, or what the router has.
+    fn lte_cell_list(&self, lock: &CellLock) -> Vec<LteCell> {
+        self.lte_cells.clone().or_else(|| lock.lte.clone()).unwrap_or_default()
+    }
+
+    fn nr_cell_list(&self, lock: &CellLock) -> Vec<NrCell> {
+        self.nr_cells.clone().or_else(|| lock.nr.clone()).unwrap_or_default()
+    }
+
+    fn lte_cell_from_fields(&self) -> LteCell {
+        LteCell { earfcn: self.fields[LTE_EARFCN].value(), pci: self.fields[LTE_PCI].value() }
+    }
+
+    fn nr_cell_from_fields(&self) -> NrCell {
+        NrCell {
+            band: self.fields[NR_BAND].value(),
+            arfcn: self.fields[NR_ARFCN].value(),
+            pci: self.fields[NR_PCI].value(),
+        }
+    }
+
+    /// Append the typed values to the radio's list.
+    fn add_cell(&mut self, nr: bool, cx: &mut Context<Self>) {
+        let lock = self.router_lock(cx);
+        if nr {
+            let cell = self.nr_cell_from_fields();
+            if let Err(e) = validate_nr_cells(std::slice::from_ref(&cell)) {
+                self.cell_error = Some(e);
+                cx.notify();
+                return;
+            }
+            let mut cells = self.nr_cell_list(&lock);
+            if !cells.contains(&cell) {
+                cells.push(cell);
+            }
+            self.nr_cells = Some(cells);
+            for i in [NR_BAND, NR_ARFCN, NR_PCI] {
+                self.fields[i].set("");
+            }
+        } else {
+            let cell = self.lte_cell_from_fields();
+            if let Err(e) = validate_lte_cells(std::slice::from_ref(&cell)) {
+                self.cell_error = Some(e);
+                cx.notify();
+                return;
+            }
+            let mut cells = self.lte_cell_list(&lock);
+            if !cells.contains(&cell) {
+                cells.push(cell);
+            }
+            self.lte_cells = Some(cells);
+            for i in [LTE_EARFCN, LTE_PCI] {
+                self.fields[i].set("");
+            }
+        }
+        self.cell_error = None;
+        cx.notify();
+    }
+
+    fn remove_cell(&mut self, nr: bool, index: usize, cx: &mut Context<Self>) {
+        let lock = self.router_lock(cx);
+        if nr {
+            let mut cells = self.nr_cell_list(&lock);
+            if index < cells.len() {
+                cells.remove(index);
+            }
+            self.nr_cells = Some(cells);
+        } else {
+            let mut cells = self.lte_cell_list(&lock);
+            if index < cells.len() {
+                cells.remove(index);
+            }
+            self.lte_cells = Some(cells);
+        }
+        self.cell_error = None;
+        cx.notify();
+    }
+
+    /// Add the serving cell to the radio's list.
+    fn add_current_cell(&mut self, nr: bool, cx: &mut Context<Self>) {
+        let lock = self.router_lock(cx);
+        let status = cx.global::<AppState>().status.clone();
+        if nr {
+            if let Some(c) = status.and_then(|s| s.current_nr_cell()) {
+                let mut cells = self.nr_cell_list(&lock);
+                if !cells.contains(&c) {
+                    cells.push(c);
+                }
+                self.nr_cells = Some(cells);
+            }
+        } else if let Some(c) = status.and_then(|s| s.current_lte_cell()) {
+            let mut cells = self.lte_cell_list(&lock);
+            if !cells.contains(&c) {
+                cells.push(c);
+            }
+            self.lte_cells = Some(cells);
+        }
+        self.cell_error = None;
+        cx.notify();
+    }
+
+    fn apply_cells(&mut self, nr: bool, cx: &mut Context<Self>) {
+        let lock = self.router_lock(cx);
+        if nr {
+            let cells = self.nr_cell_list(&lock);
+            if cells.is_empty() {
+                self.cell_error = Some("Add at least one 5G cell first.".to_string());
+                cx.notify();
+                return;
+            }
+            if let Err(e) = validate_nr_cells(&cells) {
+                self.cell_error = Some(e);
+                cx.notify();
+                return;
+            }
+            apply_nr_cell_lock(Some(cells), cx);
+            self.nr_cells = None;
+        } else {
+            let cells = self.lte_cell_list(&lock);
+            if cells.is_empty() {
+                self.cell_error = Some("Add at least one 4G cell first.".to_string());
+                cx.notify();
+                return;
+            }
+            if let Err(e) = validate_lte_cells(&cells) {
+                self.cell_error = Some(e);
+                cx.notify();
+                return;
+            }
+            apply_lte_cell_lock(Some(cells), cx);
+            self.lte_cells = None;
+        }
+        self.cell_error = None;
+        cx.notify();
+    }
+
+    fn unlock_cells(&mut self, nr: bool, cx: &mut Context<Self>) {
+        if nr {
+            apply_nr_cell_lock(None, cx);
+            self.nr_cells = None;
+        } else {
+            apply_lte_cell_lock(None, cx);
+            self.lte_cells = None;
+        }
+        self.cell_error = None;
         cx.notify();
     }
 
@@ -126,34 +339,6 @@ fn ico(name: &str, size: f32, color: Hsla) -> impl IntoElement {
     svg().path(icon(name)).size(px(size)).flex_none().text_color(color)
 }
 
-/// One radio in the cell lock section: name, lock state, cell details and an
-/// action button.
-fn cell_line(t: &Theme, radio: &str, state: &str, state_color: Hsla, detail: String, button: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(10.))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.))
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(6.))
-                        .text_sm()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(radio.to_string()))
-                        .child(div().text_color(state_color).child(state.to_string())),
-                )
-                .child(div().text_xs().text_color(t.on_surface_variant).truncate().child(detail)),
-        )
-        .child(button)
-}
-
 /// Rounded tonal disc holding a leading icon.
 fn leading(t: &Theme, name: &str, color: Hsla, bg: Hsla) -> Div {
     div()
@@ -191,11 +376,7 @@ impl Render for Popover {
             .bg(t.backdrop)
             .text_color(t.on_surface)
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|_, event: &gpui::KeyDownEvent, window, _| {
-                if event.keystroke.key == "escape" {
-                    window.remove_window();
-                }
-            }));
+            .on_key_down(cx.listener(|this, event, window, cx| this.on_key(event, window, cx)));
 
         // ---- header: network badge, operator --------------------------------------
         // "5G" large, the firmware's extra detail ("NSA") small beneath it.
@@ -509,6 +690,40 @@ impl Render for Popover {
             for (i, dns) in wan.dns.iter().enumerate() {
                 card = card.child(line(if i == 0 { "DNS" } else { "" }, dns.clone()));
             }
+            let save = t
+                .tonal()
+                .id("apn-resave")
+                .h(px(26.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .child("Save APN again");
+            let save = if busy.is_none() {
+                save.cursor_pointer()
+                    .on_click(cx.listener(|_, _, _, cx| apply_apn_resave(cx)))
+            } else {
+                t.disabled(save)
+            };
+            card = card.child(
+                div()
+                    .pt(px(2.))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .text_xs()
+                            .text_color(t.on_surface_variant)
+                            .child("Re-saves the selected APN so the modem re-dials for a new IP."),
+                    )
+                    .child(save),
+            );
             card
         });
 
@@ -709,7 +924,7 @@ impl Render for Popover {
             );
         }
 
-        // physical cell lock: one tap to lock the serving cell or unlock
+        // physical cell lock: a list of cells per radio, editable here
         if let Some(lock) = router.as_ref().and_then(|r| r.cell_lock.clone()) {
             let nr_allowed = router.as_ref().is_some_and(|r| r.allows_nr());
             let summary = match (lock.lte.is_some(), lock.nr.is_some(), lock.lte_state, lock.nr_state) {
@@ -725,90 +940,191 @@ impl Render for Popover {
                     .on_click(cx.listener(|this, _, _, cx| this.toggle(Section::CellLock, cx))),
             );
             if open {
-                let current_lte = status.as_ref().and_then(|s| s.current_lte_cell());
-                let current_nr = status.as_ref().and_then(|s| s.current_nr_cell());
-                let small_button = |id: (&'static str, usize), label: &str, enabled: bool| {
-                    let b = t
-                        .tonal()
-                        .id(id)
-                        .h(px(28.))
-                        .px(px(12.))
-                        .flex()
-                        .items_center()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(label.to_string());
-                    if enabled { b.cursor_pointer() } else { t.disabled(b) }
-                };
                 let state_color = |s: LockState| match s {
                     LockState::Locked => t.good,
                     LockState::Failed => t.bad,
                     LockState::Unlocked => t.on_surface_variant,
                 };
-                let mut list = div().flex().flex_col().gap(px(10.)).px(px(10.)).pt(px(4.)).pb(px(10.));
+                let mut list = div().flex().flex_col().gap(px(12.)).px(px(10.)).pt(px(4.)).pb(px(10.));
 
-                // 4G
-                let detail = match lock.lte.as_ref().and_then(|c| c.first()) {
-                    Some(c) => format!("EARFCN {} · PCI {}", c.earfcn, if c.pci.is_empty() { "any" } else { &c.pci }),
-                    None => match &current_lte {
-                        Some(c) => format!("Now on EARFCN {} · PCI {}", c.earfcn, c.pci),
-                        None => "No 4G cell".to_string(),
-                    },
-                };
-                let button = if lock.lte.is_some() {
-                    small_button(("cell-lte", 0), "Unlock", can_change)
-                        .when(can_change, |b| b.on_click(cx.listener(|_, _, _, cx| apply_lte_cell_lock(None, cx))))
-                } else {
-                    let cell = current_lte.clone();
-                    small_button(("cell-lte", 1), "Lock to current", can_change && cell.is_some())
-                        .when(can_change && cell.is_some(), |b| {
-                            b.on_click(cx.listener(move |_, _, _, cx| apply_lte_cell_lock(cell.clone(), cx)))
-                        })
-                };
-                list = list.child(cell_line(&t, "4G", lock.lte_state.label(), state_color(lock.lte_state), detail, button));
-
-                // 5G, when the network mode can use it
-                if nr_allowed {
-                    let detail = match lock.nr.as_ref().and_then(|c| c.first()) {
-                        Some(c) => format!("n{} · {} · PCI {}", c.band, c.arfcn, if c.pci.is_empty() { "any" } else { &c.pci }),
-                        None => match &current_nr {
-                            Some(c) => format!("Now on n{} · {} · PCI {}", c.band, c.arfcn, c.pci),
-                            None => "No 5G cell attached".to_string(),
-                        },
-                    };
-                    let button = if lock.nr.is_some() {
-                        small_button(("cell-nr", 0), "Unlock", can_change)
-                            .when(can_change, |b| b.on_click(cx.listener(|_, _, _, cx| apply_nr_cell_lock(None, cx))))
+                for nr in [false, true] {
+                    if nr && !nr_allowed {
+                        continue;
+                    }
+                    let (state, locked) = if nr {
+                        (lock.nr_state, lock.nr.is_some())
                     } else {
-                        let cell = current_nr.clone();
-                        small_button(("cell-nr", 1), "Lock to current", can_change && cell.is_some())
-                            .when(can_change && cell.is_some(), |b| {
-                                b.on_click(cx.listener(move |_, _, _, cx| apply_nr_cell_lock(cell.clone(), cx)))
-                            })
+                        (lock.lte_state, lock.lte.is_some())
                     };
-                    list = list
-                        .child(cell_line(&t, "5G", lock.nr_state.label(), state_color(lock.nr_state), detail, button))
-                        .child(
+                    let cells: Vec<String> = if nr {
+                        self.nr_cell_list(&lock)
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "n{} · ARFCN {} · PCI {}",
+                                    c.band,
+                                    c.arfcn,
+                                    if c.pci.is_empty() { "any" } else { &c.pci }
+                                )
+                            })
+                            .collect()
+                    } else {
+                        self.lte_cell_list(&lock)
+                            .iter()
+                            .map(|c| {
+                                format!(
+                                    "EARFCN {} · PCI {}",
+                                    c.earfcn,
+                                    if c.pci.is_empty() { "any" } else { &c.pci }
+                                )
+                            })
+                            .collect()
+                    };
+
+                    let mut block = div().flex().flex_col().gap(px(8.));
+                    let mut head = div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(if nr { "5G" } else { "4G" }))
+                        .child(div().text_xs().text_color(state_color(state)).child(state.label()));
+                    if locked {
+                        let unlock = t
+                            .text_button()
+                            .id(("cell-unlock", nr as usize))
+                            .h(px(24.))
+                            .px(px(6.))
+                            .text_xs()
+                            .child("Unlock");
+                        let unlock = if can_change {
+                            unlock.on_click(cx.listener(move |this, _, _, cx| this.unlock_cells(nr, cx)))
+                        } else {
+                            t.disabled(unlock)
+                        };
+                        head = head.child(div().flex_1()).child(unlock);
+                    }
+                    block = block.child(head);
+
+                    if cells.is_empty() {
+                        block = block.child(
                             div()
                                 .text_xs()
                                 .text_color(t.on_surface_variant)
-                                .child("In NSA mode, lock the 4G and the 5G cell together."),
+                                .child(if nr { "No 5G cell locked." } else { "No 4G cell locked." }),
                         );
+                    } else {
+                        for (i, label) in cells.iter().enumerate() {
+                            let remove = t
+                                .text_button()
+                                .id(("cell-remove", nr as usize * 100 + i))
+                                .h(px(24.))
+                                .px(px(6.))
+                                .text_xs()
+                                .child("Remove");
+                            let remove = if can_change {
+                                remove.on_click(cx.listener(move |this, _, _, cx| this.remove_cell(nr, i, cx)))
+                            } else {
+                                t.disabled(remove)
+                            };
+                            block = block.child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().min_w(px(0.)).text_xs().truncate().child(label.clone()))
+                                    .child(remove),
+                            );
+                        }
+                    }
+
+                    let fields: Vec<usize> = if nr {
+                        vec![NR_BAND, NR_ARFCN, NR_PCI]
+                    } else {
+                        vec![LTE_EARFCN, LTE_PCI]
+                    };
+                    let mut inputs = div().flex().flex_row().gap(px(6.));
+                    for i in fields {
+                        inputs = inputs.child(field_cell(&self.fields[i], &t, CELL_FIELD_IDS[i], window, cx).flex_1());
+                    }
+                    block = block.child(inputs);
+
+                    let add = t
+                        .tonal()
+                        .id(("cell-add", nr as usize))
+                        .h(px(28.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("Add");
+                    let add = if can_change {
+                        add.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.add_cell(nr, cx)))
+                    } else {
+                        t.disabled(add)
+                    };
+                    let current = cx.global::<AppState>().status.as_ref().is_some_and(|s| {
+                        if nr { s.current_nr_cell().is_some() } else { s.current_lte_cell().is_some() }
+                    });
+                    let add_current = t
+                        .text_button()
+                        .id(("cell-current", nr as usize))
+                        .h(px(28.))
+                        .px(px(6.))
+                        .text_xs()
+                        .child(if nr { "Add current 5G" } else { "Add current 4G" });
+                    let add_current = if can_change && current {
+                        add_current.on_click(cx.listener(move |this, _, _, cx| this.add_current_cell(nr, cx)))
+                    } else {
+                        t.disabled(add_current)
+                    };
+                    let apply = t
+                        .filled()
+                        .id(("cell-apply", nr as usize))
+                        .h(px(28.))
+                        .px(px(12.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_xs()
+                        .child("Apply");
+                    let apply = if can_change {
+                        apply.cursor_pointer().on_click(cx.listener(move |this, _, _, cx| this.apply_cells(nr, cx)))
+                    } else {
+                        t.disabled(apply)
+                    };
+                    block = block.child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(add)
+                            .child(add_current)
+                            .child(div().flex_1())
+                            .child(apply),
+                    );
+
+                    list = list.child(block);
+                    if !nr && nr_allowed {
+                        list = list.child(div().h(px(1.)).bg(t.hairline));
+                    }
                 }
-                list = list.child(
-                    div().flex().flex_row().child(
-                        t.text_button()
-                            .id("cell-edit")
-                            .h(px(28.))
-                            .px(px(8.))
+
+                if let Some(err) = &self.cell_error {
+                    list = list.child(div().text_xs().text_color(t.bad).child(err.clone()));
+                }
+                if nr_allowed {
+                    list = list.child(
+                        div()
                             .text_xs()
-                            .on_click(cx.listener(|_, _, window, cx| {
-                                window.remove_window();
-                                open_panel_at(Tab::Network, cx);
-                            }))
-                            .child("Edit cells in app"),
-                    ),
-                );
+                            .text_color(t.on_surface_variant)
+                            .child("In NSA mode, lock the 4G and the 5G cell together."),
+                    );
+                }
                 settings = settings.child(list);
             }
         }
